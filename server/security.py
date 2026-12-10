@@ -287,9 +287,12 @@ class SecurityManager:
             return request.client.host
         
         # Fallback to header ONLY if direct host is missing (e.g. some mock environments)
-        forwarded = request.headers.get("X-Forwarded-For")
+        from .utils import forwarded_for_header, resolve_client_ip
+        forwarded = forwarded_for_header(request)
         if forwarded:
-            return forwarded.split(",")[0].strip()
+            resolved = resolve_client_ip(None, forwarded)
+            if resolved:
+                return resolved
             
         return "127.0.0.1"
 

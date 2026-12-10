@@ -1,13 +1,12 @@
 import logging
-import ipaddress
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 from sqlalchemy.orm import Session
 from datetime import timedelta
 
 from .database import SessionLocal
-from .config import settings
 from .security import SecurityManager
+from .utils import forwarded_for_header, is_trusted_proxy, resolve_client_ip
 
 logger = logging.getLogger("zero_vault.security")
 
@@ -49,39 +48,19 @@ class ProxyHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         if request.scope.get("type") == "websocket":
             return await call_next(request)
-        forwarded_for = request.headers.get("x-forwarded-for")
+        forwarded_for = forwarded_for_header(request)
         if forwarded_for:
-            # The client IP is the first entry in X-Forwarded-For
-            client_ip = forwarded_for.split(",")[0].strip()
-            
-            # Verify if the immediate requester IP is a trusted proxy
             # If request.client is None (e.g. test client), we might skip or assume trusted in dev
             requester_ip = request.client.host if request.client else "127.0.0.1"
-            trusted = False
-            try:
-                requester_addr = ipaddress.ip_address(requester_ip)
-                for entry in settings.TRUSTED_PROXY_RANGES:
-                    try:
-                        if "/" in entry:
-                            if requester_addr in ipaddress.ip_network(entry, strict=False):
-                                trusted = True
-                                break
-                        elif requester_ip == entry:
-                            trusted = True
-                            break
-                    except ValueError:
-                        continue
-            except ValueError:
-                trusted = False
 
-            if trusted:
-                try:
-                    ipaddress.ip_address(client_ip)
+            if is_trusted_proxy(requester_ip):
+                # Rightmost hop that is not a trusted proxy; never the leftmost,
+                # which the client controls (see utils.resolve_client_ip).
+                client_ip = resolve_client_ip(requester_ip, forwarded_for)
+                if client_ip and client_ip != requester_ip:
                     # Rewrite the client in scope so request.client.host returns the real client IP
                     request.scope["client"] = (client_ip, request.client.port if request.client else 0)
-                except ValueError:
-                    logger.warning("Invalid X-Forwarded-For client IP from trusted proxy: %s", client_ip)
             else:
                 logger.warning(f"Untrusted proxy header detected from {requester_ip}. Header ignored.")
-                
+
         return await call_next(request)
