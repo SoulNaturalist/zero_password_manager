@@ -17,37 +17,76 @@ from .config import settings
 # before this migration still exist; they are no longer decrypted server-side.
 
 
+def is_trusted_proxy(ip: str) -> bool:
+    """True if ``ip`` is listed in (or inside a range of) TRUSTED_PROXY_RANGES."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    for entry in settings.TRUSTED_PROXY_RANGES:
+        try:
+            if "/" in entry:
+                if addr in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif addr == ipaddress.ip_address(entry):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def resolve_client_ip(peer_ip: Optional[str], forwarded_for: Optional[str]) -> Optional[str]:
+    """
+    Resolve the real client IP from the TCP peer and an X-Forwarded-For header.
+
+    Each proxy APPENDS the address it received the request from, so only the
+    right-hand end of the header is written by infrastructure we trust; the
+    left-hand end is whatever the client sent. Walk from the right, skipping
+    trusted proxies, and return the first hop that is not one: that is the
+    address our own proxy saw. Never read further left than that.
+
+    - Peer is not a trusted proxy: the header is ignored, the peer is the client.
+    - A hop is not a valid IP: stop and return the last address we could
+      attribute (the proxy that forwarded it) rather than skipping past it
+      onto client-controlled values.
+    - Every hop is a trusted proxy: return the leftmost one.
+    """
+    if peer_ip is not None and not is_trusted_proxy(peer_ip):
+        return peer_ip
+    if not forwarded_for:
+        return peer_ip
+
+    resolved = peer_ip
+    for hop in reversed(forwarded_for.split(",")):
+        candidate = hop.strip()
+        try:
+            ipaddress.ip_address(candidate)
+        except ValueError:
+            return resolved
+        if not is_trusted_proxy(candidate):
+            return candidate
+        resolved = candidate
+    return resolved
+
+
+def forwarded_for_header(request: Request) -> Optional[str]:
+    """
+    All X-Forwarded-For values as one comma-separated chain, in order.
+
+    Some proxies (e.g. HAProxy's ``option forwardfor``) add their own header
+    line instead of appending to the client's, so the client-supplied line
+    comes first. Reading only the first line would hand the client the whole
+    chain; join every line, as uvicorn's ProxyHeadersMiddleware does.
+    """
+    values = request.headers.getlist("x-forwarded-for")
+    return ", ".join(values) if values else None
+
+
 def get_client_ip(request: Request) -> str:
     """Return the real client IP, trusting X-Forwarded-For only from trusted proxies."""
-    requester_ip = request.client.host if request.client else None
-    if requester_ip:
-        try:
-            requester_addr = ipaddress.ip_address(requester_ip)
-            for entry in settings.TRUSTED_PROXY_RANGES:
-                try:
-                    if "/" in entry:
-                        if requester_addr in ipaddress.ip_network(entry, strict=False):
-                            break
-                    elif requester_ip == entry:
-                        break
-                except ValueError:
-                    continue
-            else:
-                return requester_ip
-        except ValueError:
-            return requester_ip
-
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        for hop in forwarded.split(","):
-            candidate = hop.strip()
-            try:
-                ipaddress.ip_address(candidate)
-                return candidate
-            except ValueError:
-                continue
-
-    return requester_ip or "unknown"
+    peer_ip = request.client.host if request.client else None
+    resolved = resolve_client_ip(peer_ip, forwarded_for_header(request))
+    return resolved or "unknown"
 
 
 def get_favicon_url(site_url: Optional[str]) -> Optional[str]:
